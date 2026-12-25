@@ -495,8 +495,12 @@ if(!sess||!accts()[sess]){
 }
 const ME=accts()[sess];
 const PROFILE_API=window.DALAL_PROFILE_API||(location.protocol==='file:'?'http://127.0.0.1:8000':'');
+const CHART_SYNC_API=window.DALAL_PROFILE_API||(location.protocol==='file:'?'http://127.0.0.1:8000':'');
 let backendSyncEnabled=false,backendSyncTimer=null,backendSyncBusy=false,backendSyncPending=false,clearBackendHistory=false;
 let profileData=null,profileReport=null,reportPeriod='daily',profileStatus='Profile and reports sync when the local backend is running.';
+/* ---------- chart sync state ---------- */
+let chartSyncEnabled=false,chartSyncStatus='Chart workspaces saved locally. Connect to cloud backup when logged in.',chartSyncPending=false,chartSyncBusy=false,chartSyncQueue=[];
+let lastCloudChartSync=null;
 /* ---------- state ---------- */
 const KEY='nivesh-practice-v1-'+sess;
 function load(){try{const j=localStorage.getItem(KEY);return j?JSON.parse(j):null}catch(e){return null}}
@@ -567,6 +571,122 @@ async function saveProfile(){
   }catch(error){profileStatus=`Profile save failed: ${error.message}`}
   render(true);
 }
+
+/* ---------- chart workspace sync ---------- */
+async function chartRequest(method,path,body){
+  const response=await fetch(CHART_SYNC_API+path,{method,headers:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});
+  let data={};try{data=await response.json()}catch(error){if(response.ok)throw error}
+  if(!response.ok)throw new Error(data.detail||`Chart sync failed (${response.status}).`);
+  return data;
+}
+
+async function syncChartsFromCloud(){
+  if(!chartSyncEnabled||!ME||!lastCloudChartSync)return;
+  if(chartSyncBusy){chartSyncPending=true;return}
+  chartSyncBusy=true;
+  try{
+    const serverTime=await chartRequest('GET','/api/server-time');
+    const remoteCharts=await chartRequest('GET','/api/charts',{email:sess,if_modified_since:lastCloudChartSync});
+    if(!Array.isArray(remoteCharts.charts)){
+      chartSyncStatus='Cloud backup not available. Start the local backend.';
+    }else{
+      let merged=false;
+      const localCharts=await getAllCharts();
+      const remoteMap=new Map(remoteCharts.charts.map(c=>[c.key,c]));
+      for(const local of localCharts){
+        const remote=remoteMap.get(local.key);
+        if(remote&&remote.updated_at&&local.savedAt&&remote.updated_at>local.savedAt){
+          // Remote is newer, merge (prefer remote drawings, use local CSV if available)
+          const mergedChart={...local,...remote,updated_at:remote.updated_at};
+          await chartStore('readwrite',local.key,mergedChart);
+          merged=true;
+        }
+      }
+      if(remoteCharts.charts.length>localCharts.length){
+        // New remote charts to download
+        chartSyncStatus='Downloading newer charts from cloud…';
+        for(const remote of remoteCharts.charts){
+          const local=localCharts.find(c=>c.key===remote.key);
+          if(!local||remote.updated_at>(local.savedAt||0)){
+            await chartStore('readwrite',remote.key,remote);
+            merged=true;
+          }
+        }
+      }
+      lastCloudChartSync=serverTime;
+      if(merged){
+        await refreshChartList();
+        chartSyncStatus='Cloud sync complete.';
+      }else{
+        chartSyncStatus='Up to date.';
+      }
+    }
+  }catch(error){
+    chartSyncStatus=`Cloud sync: ${error.message}`;
+    document.getElementById('chartSyncStatus')?.textContent=esc(chartSyncStatus);
+  }finally{
+    chartSyncBusy=false;
+    if(chartSyncPending){chartSyncPending=false;setImmediate?.(syncChartsFromCloud);}
+  }
+}
+
+async function pushChartToCloud(chart){
+  if(!chartSyncEnabled||!ME)return false;
+  try{
+    const snapshot={key:chart.key,fileName:chart.fileName||'',csvBase:chart.csvBase||[],csvIndex:chart.csvIndex,m:chart.m,bw:chart.bw,off:chart.off,man:chart.man||null,drawings:chart.drawings||[],dateStart:chart.dateStart||'',dateEnd:chart.dateEnd||'',savedAt:chart.savedAt||Date.now(),updated_at:Date.now(),email:sess};
+    await chartRequest('POST','/api/charts',snapshot);
+    return true;
+  }catch(error){console.warn('Cloud push failed:',error);return false}
+}
+
+async function queueChartSync(key){
+  if(!chartSyncEnabled||!ME)return;
+  chartSyncQueue.push(key);
+  if(chartSyncBusy){chartSyncPending=true;return}
+  if(navigator.onLine){
+    try{
+      const chart=PENDING_CHARTS.find(c=>c.key===key);
+      if(chart){await pushChartToCloud(chart);if(--chartSyncQueue.length>0)queueChartSync(chartSyncQueue[0]);else chartSyncQueue=[];}
+    }catch(error){console.warn('Queued chart sync failed:',error)}
+  }
+}
+
+function exportChartsBackup(){
+  const backup=PENDING_CHARTS.map(c=>({key:c.key,fileName:c.fileName||'',csvBase:c.csvBase||[],csvIndex:c.csvIndex,m:c.m,bw:c.bw,off:c.off,man:c.man||null,drawings:c.drawings||[],dateStart:c.dateStart||'',dateEnd:c.dateEnd||''}));
+  const blob=new Blob([JSON.stringify(backup,null,2)],{type:'application/json'});
+  const url=URL.createObjectURL(blob);
+  const a=document.createElement('a');
+  a.href=url;a.download='nivesh-charts-backup-'+new Date().toISOString().split('T')[0]+'.json';
+  a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+
+async function importChartsBackup(file){
+  if(!file)return;
+  return new Promise((resolve,reject)=>{
+    const reader=new FileReader();
+    reader.onload=async e=>{
+      try{
+        const backup=JSON.parse(e.target.result);
+        if(!Array.isArray(backup)){reject(new Error('Invalid backup file'));return}
+        for(const ch of backup){
+          if(ch.key){
+            const existing=await chartStore('readonly',ch.key);
+            if(existing&&existing.savedAt>ch.savedAt){
+              if(!confirm(`Local chart "${ch.fileName||ch.key}" is newer than the imported version. Overwrite?`)){continue}
+            }
+            const toSave={...ch,savedAt:Date.now()};
+            await chartStore('readwrite',ch.key,toSave);
+          }
+        }
+        await refreshChartList();
+        resolve('Imported '+backup.length+' charts');
+      }catch(error){reject(error)}
+    };
+    reader.onerror=()=>reject(new Error('Failed to read file'));
+    reader.readAsText(file);
+  });
+}
+
 function log(kind,name,qty,price,amt){st.orders.unshift({id:uid(),t:simNow(),kind,name,qty,price,amt});if(st.orders.length>200)st.orders.length=200}
 function pf(){
   let sv=0,si=0,sd=0,fv=0,fi=0,fd=0;
@@ -818,7 +938,7 @@ function vAiCoach(){
 }
 
 function vMore(){
-  const segs=[['ai','AI Coach'],['lab','Practice Lab'],['calc','SIP calculator'],['orders','Orders'],['set','Settings']];
+  const segs=[['ai','AI Coach'],['lab','Practice Lab'],['calc','SIP calculator'],['orders','Orders'],['set','Settings'],['charts','Recent Charts']];
   let body='';
   if(mseg==='calc'){
     body=`<div class="card pad" id="calc">
@@ -834,6 +954,23 @@ function vMore(){
   }else if(mseg==='orders'){
     body=st.orders.length?`<div class="card list">${st.orders.slice(0,60).map(o=>{const inn=o.kind==='BUY'||o.kind==='SIP';const unit=o.fo?o.qty+' qty':(o.kind==='SIP'||o.kind==='REDEEM'||(o.kind!=='BUY'&&o.kind!=='SELL')||o.name.includes('Fund'))&&!SM[Object.keys(SM).find(k=>SM[k].name===o.name)]?fmt(o.qty,3)+' units':o.qty+' sh';
       const stock=S.find(x=>x.name===o.name),actionable=stock||o.foInfo,pnl=Number(o.pnl||0);return`<div class="row static order-row"><span class="tag ${inn?'in':'out'}">${o.kind}</span><div class="grow"><div class="nm">${esc(o.name)}</div><div class="sub">${dstr(o.t)} · ${unit} @ ${inr(o.price)}</div></div><div style="text-align:right"><div class="num">${inr(o.amt)}</div>${o.pnl!==undefined?`<div class="order-pnl ${pnl>=0?'gain':'loss'}">${pnl>=0?'+':'−'}${inr(Math.abs(pnl))}</div>`:''}</div>${actionable?`<div class="order-actions"><button class="pb buy-mini" data-act="historyorder" data-id="${o.id}" data-side="buy">Buy</button><button class="pb sell-mini" data-act="historyorder" data-id="${o.id}" data-side="sell">Sell</button></div>`:''}</div>`}).join('')}</div>`:`<div class="card">${empty('No orders yet.')}</div>`;
+  }else if(mseg==='charts'){
+    const list=PENDING_CHARTS.length?PENDING_CHARTS.map(ch=>`<div class="row"><div class="grow"><div class="nm">${esc(ch.fileName||'Unnamed chart')}</div><div class="sub">${ch.savedAt?new Date(ch.savedAt).toLocaleString(): 'Saved'} · ${ch.m||0}m · ${(ch.csvBase&&ch.csvBase.length||0)} candles · ${ch.d.key||ch.key}</div></div><div class="r"><button class="pb ghost" data-act="openchart" data-key="${esc(ch.key)}">Open</button><button class="pb ghost" data-act="renamechart" data-key="${esc(ch.key)}">Rename</button><button class="pb ghost" data-act="deletechart" data-key="${esc(ch.key)}">Delete</button></div></div>`).join(''):'<p class="sub">No saved charts yet.</p>';
+    body=`<div class="card pad"><div class="nm">Recent Charts</div><p class="sub" style="margin:4px 0 10px">Charts saved across app restarts. Open to resume a chart where you left off.</p>${list}</div>`;
+  }else if(mseg==='set'){
+    const syncToggle=`<button class="pb" data-act="chartsync" data-v="${chartSyncEnabled?'on':'off'}" style="padding:6px 10px">${chartSyncEnabled?'✓ Connected':'○ Not connected'}</button>`;
+    body=`<div class="card pad"><div class="nm">Cloud Backup</div><p class="sub" style="margin:4px 0 8px">Automatically save charts to cloud when logged in.</p>
+      <div id="chartSyncStatus" class="sub" style="margin:4px 0">${esc(chartSyncStatus)}</div>
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
+        ${syncToggle}
+        <label style="font-size:11px;color:var(--muted)">Sync enabled</label>
+      </div>
+      ${ME?`<div class="card pad" style="margin-top:12px"><div class="nm">Export / Import</div><p class="sub" style="margin:4px 0 8px">Backup your saved charts locally.</p>
+        <button class="btn" data-act="settingsexport" style="width:100%;margin-bottom:8px">Export Charts Backup</button>
+        <input type="file" id="chartsImportFile" accept=".json" style="display:none">
+        <button class="btn ghost" data-act="settingsimport-trigger" style="width:100%">Import Charts Backup</button>
+      </div>`:''}
+    </div>`;
   }else{
     body=`<div class="card pad" style="margin-bottom:12px"><div class="nm">${esc(ME.name)}</div><div class="sub">${esc(sess)}</div></div><div class="card pad"><div class="nm">Market time</div><p class="sub" style="margin:4px 0 12px">Simulated date: ${dstr(simNow(),{weekday:'short',day:'numeric',month:'short',year:'numeric'})}. ${st.months?`Fast-forwarded ${st.months} month${st.months>1?'s':''} so far.`:'Prices move a little every few seconds.'}</p>
       <button class="btn" data-act="ff" style="width:100%">Fast-forward 1 month</button>
@@ -1320,7 +1457,10 @@ function act(a,el){
     case'filt':sf=v;render(true);break;
     case'cat':fc=v;render(true);break;
     case'pseg':pseg=v;render(true);break;
-    case'mseg':mseg=v;render();break;
+    case'mseg':mseg=v;if(mseg==='charts')refreshChartList().then(()=>render());else render();break;
+    case'openchart':{const ch=PENDING_CHARTS.find(x=>x.key===el.dataset.key);if(!ch)break;const type=ch.key[0],id=ch.key.slice(1);if(type==='i')detail={t:'index',id:+id};else if(type==='s')detail={t:'stock',id};else{const parts=id.split('|');detail={t:'prem',i:{u:parts[0],t:parts[1],k:+parts[2],e:parts[3]}}}openPro();break}
+    case'renamechart':{const key=el.dataset.key,ch=PENDING_CHARTS.find(x=>x.key===key);if(!ch)break;const nm=prompt('Enter new name for this chart:',ch.fileName||'');if(nm!==null){ch.fileName=nm;chartStore('readwrite',key,ch).then(refreshChartList).then(()=>render(true))}break}
+    case'deletechart':{const key=el.dataset.key;if(confirm('Delete this saved chart and its drawing data?')){chartStore('readwrite',key,null).then(refreshChartList).then(()=>render(true))}break}
     case'aiprompt':{const q=$('#aiQ');if(q){q.value=v;$('#aiOut').innerHTML='<div class="nm">Ready to explain</div><p class="sub">Tap Explain to see the response.</p>'}break}
     case'aiask':{const q=$('#aiQ'),out=$('#aiOut');if(q&&out){const answer=aiCoachReply(q.value);out.innerHTML='<div class="nm">Learning assistant</div><div class="ai-answer" style="margin-top:8px">'+esc(answer)+'</div>'}break;}
     case'order':if(el.disabled)return;sheet={type:'stock',sym:detail.id,side:el.dataset.side,qty:1};renderSheet();break;
@@ -1368,6 +1508,9 @@ function act(a,el){
     case'ff':fastForward();break;
     case'detailcsv':{const f=$('#detailCsvFile');if(f)f.click();break}
     case'pro':openPro();break;
+    case'chartsync':{chartSyncEnabled=!chartSyncEnabled;toast(chartSyncEnabled?'Cloud backup enabled':'Cloud backup disabled');render(true);break}
+    case'settingsexport':{exportChartsBackup();render(true);break}
+    case'settingsimport-trigger':{const f=$('#chartsImportFile');if(f)f.click();break}
     case'logout':ls.d(SK);location.reload();break;
     case'reset':if(!armed){armed=true;el.textContent='Tap again to erase all practice data';setTimeout(()=>{armed=false;if(el.isConnected)el.textContent='Reset practice account'},4000)}else{armed=false;doReset()}break;
   }
@@ -1381,7 +1524,9 @@ document.addEventListener('keydown',e=>{
   if((e.key==='Enter'||e.key===' ')&&e.target.matches&&e.target.matches('[role=button]')){e.preventDefault();e.target.click()}
 });
 
-document.addEventListener('change',e=>{if(e.target&&e.target.id==='detailCsvFile'){const f=e.target.files&&e.target.files[0];if(!f)return;pendingChartCsvFile=f;pendingChartCsvName=f.name;const status=document.getElementById('detailCsvStatus');if(status)status.textContent='Loaded: '+f.name;toast('CSV selected: '+f.name+' · Open Full Chart');e.target.value=''}});
+document.addEventListener('change',e=>{
+  if(e.target&&e.target.id==='detailCsvFile'){const f=e.target.files&&e.target.files[0];if(!f)return;pendingChartCsvFile=f;pendingChartCsvName=f.name;const status=document.getElementById('detailCsvStatus');if(status)status.textContent='Loaded: '+f.name;toast('CSV selected: '+f.name+' · Open Full Chart');e.target.value=''};
+  if(e.target&&e.target.id==='chartsImportFile'){const f=e.target.files&&e.target.files[0];if(!f)return;importChartsBackup(f).then(r=>{toast(r||'Charts imported successfully')});e.target.value=''}});
 
 /* ---------- Pro chart: full screen, pan / pinch zoom, timeframes, drawing tools, Long/Short R:R ---------- */
 const TFS=[['1m',1],['2m',2],['3m',3],['5m',5],['10m',10],['15m',15],['30m',30],['1D',1440]];
@@ -1393,6 +1538,9 @@ const CHART_DB='nivesh-chart-workspace-v1',CHART_STORE='charts';
 let chartDbPromise=null;
 function chartDb(){if(!('indexedDB' in window))return Promise.reject(Error('IndexedDB unavailable'));if(!chartDbPromise)chartDbPromise=new Promise((resolve,reject)=>{const req=indexedDB.open(CHART_DB,1);req.onupgradeneeded=()=>{const db=req.result;if(!db.objectStoreNames.contains(CHART_STORE))db.createObjectStore(CHART_STORE,{keyPath:'key'})};req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error)});return chartDbPromise}
 async function chartStore(mode,key,value){const db=await chartDb();return new Promise((resolve,reject)=>{const tx=db.transaction(CHART_STORE,mode),os=tx.objectStore(CHART_STORE),req=mode==='readonly'?os.get(key):value===null?os.delete(key):os.put(value);req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);tx.onabort=()=>reject(tx.error)})}
+async function getAllCharts(){const db=await chartDb();return new Promise((resolve,reject)=>{const tx=db.transaction(CHART_STORE,'readonly'),os=tx.objectStore(CHART_STORE),req=os.getAll();req.onsuccess=()=>resolve(req.result||[]);req.onerror=()=>reject(req.error)})}
+let PENDING_CHARTS=[];
+async function refreshChartList(){const charts=await getAllCharts();PENDING_CHARTS=charts.map(c=>({...c,savedAt:c.savedAt||0})).sort((a,b)=>b.savedAt-a.savedAt);const listEl=document.querySelector('[data-act="openchart"],[data-act="renamechart"],[data-act="deletechart"]').parentElement?.parentElement?.querySelector('.row');if(listEl){/* Will be re-rendered via render() */}}
 
 function proDesc(){
   if(detail.t==='index'){const ix=IDX[detail.id];return{key:'i'+detail.id,title:ix.n,px:()=>idxVal(ix,'px'),prev:()=>idxVal(ix,'prev'),vol:.0011,q:1,fu:['NIFTY','SENSEX','BANKNIFTY'][detail.id]||null}}
@@ -1639,6 +1787,7 @@ if('serviceWorker' in navigator){navigator.serviceWorker.register('sw.js').then(
 
 render();
 backendSyncEnabled=true;queueBackendSync();
+if(ME){chartSyncEnabled=true;refreshChartList().then(()=>syncChartsFromCloud())}
 if(legacyAutoActivity)toast('Auto strategy removed. Any open positions remain for manual management.');
 })();
 </script>
