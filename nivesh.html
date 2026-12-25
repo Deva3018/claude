@@ -623,7 +623,7 @@ async function syncChartsFromCloud(){
     }
   }catch(error){
     chartSyncStatus=`Cloud sync: ${error.message}`;
-    document.getElementById('chartSyncStatus')?.textContent=esc(chartSyncStatus);
+    const se=document.getElementById('chartSyncStatus');if(se)se.textContent=esc(chartSyncStatus);
   }finally{
     chartSyncBusy=false;
     if(chartSyncPending){chartSyncPending=false;setImmediate?.(syncChartsFromCloud);}
