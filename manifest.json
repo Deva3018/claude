@@ -1,79 +1,60 @@
+
 {
-  "id": "/nivesh.html",
+  "id": "./nivesh.html",
   "name": "Nivesh Practice",
   "short_name": "Nivesh",
-  "description": "Simulated trading & investing practice app — virtual portfolio, mutual funds, F&O lab, charts, and journal.",
-  "start_url": "/nivesh.html",
-  "scope": "/",
+  "description": "Simulated trading and investing practice app.",
+  "start_url": "./nivesh.html",
+  "scope": "./",
   "display": "standalone",
   "orientation": "portrait",
   "theme_color": "#3A47D5",
   "background_color": "#F4F5FA",
   "icons": [
     {
-      "src": "icons/icon-72.png",
+      "src": "./icons/icon-72.png",
       "sizes": "72x72",
-      "type": "image/png",
-      "purpose": "any maskable"
+      "type": "image/png"
     },
     {
-      "src": "icons/icon-96.png",
+      "src": "./icons/icon-96.png",
       "sizes": "96x96",
-      "type": "image/png",
-      "purpose": "any maskable"
+      "type": "image/png"
     },
     {
-      "src": "icons/icon-128.png",
+      "src": "./icons/icon-128.png",
       "sizes": "128x128",
-      "type": "image/png",
-      "purpose": "any maskable"
+      "type": "image/png"
     },
     {
-      "src": "icons/icon-144.png",
+      "src": "./icons/icon-144.png",
       "sizes": "144x144",
-      "type": "image/png",
-      "purpose": "any maskable"
+      "type": "image/png"
     },
     {
-      "src": "icons/icon-152.png",
+      "src": "./icons/icon-152.png",
       "sizes": "152x152",
-      "type": "image/png",
-      "purpose": "any maskable"
+      "type": "image/png"
     },
     {
-      "src": "icons/icon-192.png",
+      "src": "./icons/icon-192.png",
       "sizes": "192x192",
-      "type": "image/png",
-      "purpose": "any maskable"
+      "type": "image/png"
     },
     {
-      "src": "icons/icon-384.png",
+      "src": "./icons/icon-384.png",
       "sizes": "384x384",
-      "type": "image/png",
-      "purpose": "any maskable"
+      "type": "image/png"
     },
     {
-      "src": "icons/icon-512.png",
+      "src": "./icons/icon-512.png",
       "sizes": "512x512",
-      "type": "image/png",
-      "purpose": "any maskable"
+      "type": "image/png"
     }
   ],
-  "categories": ["finance", "education", "productivity"],
-  "screenshots": [
-    {
-      "src": "screenshots/mobile.png",
-      "sizes": "390x844",
-      "type": "image/png",
-      "form_factor": "narrow",
-      "label": "Nivesh Practice home on mobile"
-    },
-    {
-      "src": "screenshots/desktop.png",
-      "sizes": "1280x720",
-      "type": "image/png",
-      "form_factor": "wide",
-      "label": "Nivesh Practice chart on desktop"
-    }
+  "categories": [
+    "finance",
+    "education",
+    "productivity"
   ]
 }
